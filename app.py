@@ -110,14 +110,15 @@ def accept_tdl_event(event:dict,authorization:str|None=Header(None)):
  except ValueError as exc:
   raise HTTPException(403,str(exc))
  payload=parsed.model_dump(mode='json')
+ duplicate=False
  with conn() as c:
-  existing=c.execute('SELECT event_id,idempotency_key,payload FROM nexus_tdl_events WHERE event_id=%s OR idempotency_key=%s',(parsed.id,parsed.ung.idempotency_key)).fetchone()
-  if existing:
-   if existing['event_id']!=parsed.id or existing['idempotency_key']!=parsed.ung.idempotency_key or existing['payload']!=payload:
+  inserted=c.execute('INSERT INTO nexus_tdl_events(event_id,idempotency_key,producer_id,payload,created_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING event_id',(parsed.id,parsed.ung.idempotency_key,producer_id,psycopg.types.json.Jsonb(payload),utcnow())).fetchone()
+  if not inserted:
+   existing=c.execute('SELECT event_id,idempotency_key,payload FROM nexus_tdl_events WHERE event_id=%s OR idempotency_key=%s',(parsed.id,parsed.ung.idempotency_key)).fetchone()
+   if not existing or existing['event_id']!=parsed.id or existing['idempotency_key']!=parsed.ung.idempotency_key or existing['payload']!=payload:
     raise HTTPException(409,'event_id_or_idempotency_key_conflict')
-   return {'accepted':True,'duplicate':True,'event_id':parsed.id}
-  c.execute('INSERT INTO nexus_tdl_events(event_id,idempotency_key,producer_id,payload,created_at) VALUES(%s,%s,%s,%s,%s)',(parsed.id,parsed.ung.idempotency_key,producer_id,psycopg.types.json.Jsonb(payload),utcnow()))
- return {'accepted':True,'duplicate':False,'event_id':parsed.id,'status':'durably_accepted'}
+   duplicate=True
+ return {'accepted':True,'duplicate':duplicate,'event_id':parsed.id,'status':'durably_accepted'}
 
 @app.post('/v1/inbound',status_code=202)
 def inbound(b:MessageIn,authorization:str|None=Header(None)):
