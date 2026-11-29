@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import urllib.error
 
 import lagrange_transport
 import pulsar_transport
@@ -74,7 +75,7 @@ def test_retry_uses_fresh_lagrange_nonce_and_stable_idempotency_key(monkeypatch)
     seen = []
 
     def fake_urlopen(request, timeout):
-        seen.append((request.headers["X-lagrange-nonce"], json.loads(request.data.decode())))
+        seen.append((request.get_header("X-Lagrange-Nonce"), json.loads(request.data.decode())))
         if len(seen) == 1:
             raise urllib.error.HTTPError(request.full_url, 502, "bad gateway", {}, None)
         class Response:
