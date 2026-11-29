@@ -1,0 +1,18 @@
+name: NEXUS TDL Integration CI
+on:
+  push:
+    branches: [feature/tdl-durable-outbox, feature/tdl-atomic-outbox-integration]
+  pull_request:
+    branches: [main, feature/tdl-durable-outbox]
+jobs:
+  tdl-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q
+      - run: python -m compileall -q .
+      - run: python -c "import app; assert app.health()['status']=='ok'"
