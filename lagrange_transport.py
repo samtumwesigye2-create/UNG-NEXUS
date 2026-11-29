@@ -50,15 +50,17 @@ def build_request(envelope: dict, *, timestamp: str | None = None, nonce: str | 
 def relay(envelope: dict):
     if not LAGRANGE_BASE_URL:
         return False, 0, None, "lagrange_not_configured", None
-    try:
-        body, headers = build_request(envelope)
-    except RuntimeError as exc:
-        return False, 0, None, str(exc), None
-
     last_error = None
     last_code = None
     last_result = None
     for attempt in range(1, DELIVERY_RETRIES + 1):
+        try:
+            # Every signed attempt must claim a fresh replay-protection nonce.
+            # The message ID remains stable so PULSAR can deduplicate retries.
+            body, headers = build_request(envelope)
+        except RuntimeError as exc:
+            return False, attempt, None, str(exc), None
+
         req = urllib.request.Request(
             LAGRANGE_BASE_URL + RELAY_PATH,
             data=body,

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import urllib.error
 
 import lagrange_transport
 import pulsar_transport
@@ -60,3 +61,36 @@ def test_pulsar_transport_prefers_lagrange(monkeypatch):
 
     assert result == expected
     assert seen["envelope"] == envelope
+
+
+def test_retry_uses_fresh_lagrange_nonce_and_stable_idempotency_key(monkeypatch):
+    monkeypatch.setattr(lagrange_transport, "LAGRANGE_BASE_URL", "https://lagrange.example")
+    monkeypatch.setattr(lagrange_transport, "LAGRANGE_SERVICE_NAME", "UNG-NEXUS")
+    monkeypatch.setattr(lagrange_transport, "LAGRANGE_KEY_ID", "primary")
+    monkeypatch.setattr(lagrange_transport, "LAGRANGE_SECRET", "shared-secret")
+    monkeypatch.setattr(lagrange_transport, "DELIVERY_RETRIES", 2)
+    monkeypatch.setattr(lagrange_transport.time, "sleep", lambda *_: None)
+
+    envelope = {"message_id": "stable-message-001", "payload": {"probe": True}}
+    seen = []
+
+    def fake_urlopen(request, timeout):
+        seen.append((request.get_header("X-Lagrange-Nonce"), json.loads(request.data.decode())))
+        if len(seen) == 1:
+            raise urllib.error.HTTPError(request.full_url, 502, "bad gateway", {}, None)
+        class Response:
+            status = 202
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return b'{"status":"queued"}'
+        return Response()
+
+    monkeypatch.setattr(lagrange_transport.urllib.request, "urlopen", fake_urlopen)
+    result = lagrange_transport.relay(envelope)
+
+    assert result[0] is True
+    assert len(seen) == 2
+    assert seen[0][0] != seen[1][0]
+    assert [item[1]["idempotency_key"] for item in seen] == [
+        "stable-message-001", "stable-message-001"
+    ]
