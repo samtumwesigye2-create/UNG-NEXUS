@@ -23,8 +23,7 @@ def auth(permission,authorization):
  return principal
 def conn():return psycopg.connect(DB,row_factory=dict_row)
 def utcnow():return datetime.now(timezone.utc)
-def run_apollo_acceptance_probe()
- if PULSAR_BASE_URL:start_outbox_worker():
+def run_apollo_acceptance_probe():
  if not APOLLO_BASE_URL or not DB:return
  t=utcnow();status='failed';code=None;mid=None;error=None
  try:
@@ -44,6 +43,7 @@ def init():
   for sql in ['ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS response_code INTEGER','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS delivery_error TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS direction TEXT NOT NULL DEFAULT \'outbound\'','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS principal_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS correlation_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS trace_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS schema_version TEXT NOT NULL DEFAULT \'1.0\'','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 50','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS classification TEXT NOT NULL DEFAULT \'internal\'']:c.execute(sql)
   if APOLLO_BASE_URL:c.execute('INSERT INTO nexus_endpoints(id,name,base_url,system_id,enabled,created_at) VALUES(%s,%s,%s,%s,true,%s) ON CONFLICT(name) DO UPDATE SET base_url=EXCLUDED.base_url,system_id=EXCLUDED.system_id,enabled=true',(str(uuid4()),'UNG-APOLLO',APOLLO_BASE_URL+'/v1/nexus/inbound','UNG-APOLLO',utcnow()))
  run_apollo_acceptance_probe()
+ if PULSAR_BASE_URL:start_outbox_worker()
 class EndpointIn(BaseModel):name:str;base_url:HttpUrl;system_id:str;enabled:bool=True
 class MessageIn(BaseModel):source_system:str;target_system:str;message_type:str;payload:dict;message_id:str|None=None;correlation_id:str|None=None;trace_id:str|None=None;schema_version:str='1.0';priority:int=50;classification:str='internal';connector:str|None=None
 @app.get('/')
@@ -112,7 +112,7 @@ def outbox_retry_delay(attempt):
 def run_outbox_once(batch_size=25):
  now=utcnow();lease=now+timedelta(seconds=OUTBOX_LEASE_SECONDS)
  with conn() as c:
-  rows=c.execute("SELECT message_id,envelope,attempts,max_attempts FROM nexus_outbox WHERE ((status IN ('pending','retry') AND next_attempt_at<=%s) OR (status='processing' AND (lease_until IS NULL OR lease_until<=%s))) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT %s",(now,now,batch_size)).fetchall()
+  rows=c.execute("SELECT message_id,envelope,attempts,max_attempts FROM nexus_outbox WHERE ((status IN ('pending','retry') AND next_attempt_at<=%s) OR (status='processing' AND (lease_until IS NULL OR lease_until<=%s))) ORDER BY created_at LIMIT %s FOR UPDATE SKIP LOCKED",(now,now,batch_size)).fetchall()
   claimed=[]
   for row in rows:
    attempts=int(row['attempts'] or 0)+1
