@@ -32,7 +32,7 @@ def _reject_secret_fields(value: Any, path: str = "event") -> None:
 
 
 def _version_major(value: str) -> int:
-    match = re.fullmatch(r"(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)", value)
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value)
     if not match:
         raise ValueError("schema_version must use semantic version MAJOR.MINOR.PATCH")
     return int(match.group(1))
