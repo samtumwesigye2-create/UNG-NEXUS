@@ -1,11 +1,14 @@
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, HttpUrl
-from uuid import uuid4
+from uuid import uuid4, uuid5, NAMESPACE_URL
 from datetime import datetime, timezone, timedelta
 import json, os, time, psycopg, urllib.error, urllib.request, hmac, threading
 from psycopg.rows import dict_row
 from interop import NexusEnvelope, connectors
 from pulsar_transport import relay as relay_to_pulsar
+from pydantic import ValidationError
+from tdl_contract import validate_tdl_event
+from tdl_policy import authorize_tdl_event
 app=FastAPI(title='UNG-NEXUS',version='0.6.2');DB=os.getenv('DATABASE_URL','');JANUS_BASE_URL=os.getenv('JANUS_BASE_URL','https://ung-iam-production.up.railway.app').rstrip('/');APOLLO_BASE_URL=os.getenv('APOLLO_BASE_URL','').rstrip('/');PULSAR_BASE_URL=os.getenv('PULSAR_BASE_URL','').rstrip('/');GOVBRIDGE_BASE_URL=os.getenv('GOVBRIDGE_BASE_URL','').rstrip('/');INTERNAL_SERVICE_TOKEN=os.getenv('NEXUS_INTERNAL_SERVICE_TOKEN','').strip();MESH_SERVICE_TOKEN=os.getenv('MESH_SERVICE_TOKEN','').strip();DELIVERY_TIMEOUT=float(os.getenv('NEXUS_DELIVERY_TIMEOUT','8'));DELIVERY_RETRIES=max(1,min(5,int(os.getenv('NEXUS_DELIVERY_RETRIES','3'))));OUTBOX_POLL_SECONDS=max(.5,float(os.getenv('NEXUS_OUTBOX_POLL_SECONDS','1')));OUTBOX_LEASE_SECONDS=max(10,int(os.getenv('NEXUS_OUTBOX_LEASE_SECONDS','30')));OUTBOX_MAX_ATTEMPTS=max(1,int(os.getenv('NEXUS_OUTBOX_MAX_ATTEMPTS','8')));_outbox_started=False;_outbox_lock=threading.Lock()
 def auth(permission,authorization):
  if not authorization or not authorization.lower().startswith('bearer '):raise HTTPException(401,'JANUS bearer token required')
@@ -39,7 +42,7 @@ def run_apollo_acceptance_probe():
 def init():
  if not DB:return
  with conn() as c:
-  c.execute('CREATE TABLE IF NOT EXISTS nexus_endpoints(id UUID PRIMARY KEY,name TEXT UNIQUE,base_url TEXT,system_id TEXT,enabled BOOLEAN,created_at TIMESTAMPTZ)');c.execute('CREATE TABLE IF NOT EXISTS nexus_messages(id UUID PRIMARY KEY,source_system TEXT,target_system TEXT,message_type TEXT,payload JSONB,status TEXT,created_at TIMESTAMPTZ)');c.execute('CREATE TABLE IF NOT EXISTS nexus_acceptance_checks(id UUID PRIMARY KEY,target_system TEXT,status TEXT,response_code INTEGER,message_id TEXT,error TEXT,created_at TIMESTAMPTZ)');c.execute('''CREATE TABLE IF NOT EXISTS nexus_outbox(message_id TEXT PRIMARY KEY,envelope JSONB NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,max_attempts INTEGER NOT NULL DEFAULT 8,next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),lease_until TIMESTAMPTZ,last_error TEXT,response_code INTEGER,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())''');c.execute('CREATE INDEX IF NOT EXISTS idx_nexus_outbox_due ON nexus_outbox(status,next_attempt_at,lease_until)');c.execute('''CREATE TABLE IF NOT EXISTS nexus_outbox_dlq(message_id TEXT PRIMARY KEY,envelope JSONB NOT NULL,attempts INTEGER NOT NULL,last_error TEXT,dead_lettered_at TIMESTAMPTZ NOT NULL DEFAULT NOW())''')
+  c.execute('CREATE TABLE IF NOT EXISTS nexus_endpoints(id UUID PRIMARY KEY,name TEXT UNIQUE,base_url TEXT,system_id TEXT,enabled BOOLEAN,created_at TIMESTAMPTZ)');c.execute('CREATE TABLE IF NOT EXISTS nexus_messages(id UUID PRIMARY KEY,source_system TEXT,target_system TEXT,message_type TEXT,payload JSONB,status TEXT,created_at TIMESTAMPTZ)');c.execute('CREATE TABLE IF NOT EXISTS nexus_acceptance_checks(id UUID PRIMARY KEY,target_system TEXT,status TEXT,response_code INTEGER,message_id TEXT,error TEXT,created_at TIMESTAMPTZ)');c.execute('CREATE TABLE IF NOT EXISTS nexus_tdl_events(event_id TEXT PRIMARY KEY,idempotency_key TEXT NOT NULL UNIQUE,producer_id TEXT NOT NULL,payload JSONB NOT NULL,created_at TIMESTAMPTZ NOT NULL)');c.execute('''CREATE TABLE IF NOT EXISTS nexus_outbox(message_id TEXT PRIMARY KEY,envelope JSONB NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,max_attempts INTEGER NOT NULL DEFAULT 8,next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),lease_until TIMESTAMPTZ,last_error TEXT,response_code INTEGER,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())''');c.execute('CREATE INDEX IF NOT EXISTS idx_nexus_outbox_due ON nexus_outbox(status,next_attempt_at,lease_until)');c.execute('''CREATE TABLE IF NOT EXISTS nexus_outbox_dlq(message_id TEXT PRIMARY KEY,envelope JSONB NOT NULL,attempts INTEGER NOT NULL,last_error TEXT,dead_lettered_at TIMESTAMPTZ NOT NULL DEFAULT NOW())''')
   for sql in ['ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS response_code INTEGER','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS delivery_error TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS direction TEXT NOT NULL DEFAULT \'outbound\'','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS principal_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS correlation_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS trace_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS schema_version TEXT NOT NULL DEFAULT \'1.0\'','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 50','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS classification TEXT NOT NULL DEFAULT \'internal\'']:c.execute(sql)
   if APOLLO_BASE_URL:c.execute('INSERT INTO nexus_endpoints(id,name,base_url,system_id,enabled,created_at) VALUES(%s,%s,%s,%s,true,%s) ON CONFLICT(name) DO UPDATE SET base_url=EXCLUDED.base_url,system_id=EXCLUDED.system_id,enabled=true',(str(uuid4()),'UNG-APOLLO',APOLLO_BASE_URL+'/v1/nexus/inbound','UNG-APOLLO',utcnow()))
  run_apollo_acceptance_probe()
@@ -154,6 +157,52 @@ def start_outbox_worker():
   if _outbox_started:return
   _outbox_started=True
   threading.Thread(target=_outbox_loop,name='nexus-durable-outbox',daemon=True).start()
+
+
+@app.post('/v1/events',status_code=202)
+def accept_tdl_event(event:dict,authorization:str|None=Header(None)):
+ principal=auth('nexus.events.write',authorization)
+ if 'nexus.events.write' not in set(principal.get('permissions') or []):
+  raise HTTPException(403,'explicit JANUS permission nexus.events.write required')
+ try:
+  parsed=validate_tdl_event(event)
+  producer_id=authorize_tdl_event(principal,parsed)
+ except ValidationError:
+  raise HTTPException(422,'invalid_ung_tdl_event')
+ except ValueError as exc:
+  raise HTTPException(403,str(exc))
+ try:
+  audience_targets=json.loads(os.getenv('NEXUS_TDL_AUDIENCE_TARGETS_JSON','{}'))
+ except Exception:
+  raise HTTPException(503,'tdl_audience_target_mapping_invalid')
+ if not isinstance(audience_targets,dict):
+  raise HTTPException(503,'tdl_audience_target_mapping_invalid')
+ targets={}
+ for audience in parsed.ung.audience:
+  target=audience_targets.get(audience)
+  if not isinstance(target,str) or not target.strip():
+   raise HTTPException(503,'tdl_audience_target_not_configured')
+  targets[audience]=target.strip()
+ if not PULSAR_BASE_URL or not pulsar_transport_auth_ready():
+  raise HTTPException(503,'pulsar_transport_auth_not_configured')
+ payload=parsed.model_dump(mode='json')
+ accepted_ids=[]
+ duplicate=False
+ with conn() as c:
+  inserted=c.execute('INSERT INTO nexus_tdl_events(event_id,idempotency_key,producer_id,payload,created_at) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING event_id',(parsed.id,parsed.ung.idempotency_key,producer_id,psycopg.types.json.Jsonb(payload),utcnow())).fetchone()
+  if not inserted:
+   existing=c.execute('SELECT event_id,idempotency_key,producer_id,payload FROM nexus_tdl_events WHERE event_id=%s OR idempotency_key=%s',(parsed.id,parsed.ung.idempotency_key)).fetchone()
+   if not existing or existing['event_id']!=parsed.id or existing['idempotency_key']!=parsed.ung.idempotency_key or existing['producer_id']!=producer_id or existing['payload']!=payload:
+    raise HTTPException(409,'event_id_or_idempotency_key_conflict')
+   duplicate=True
+  else:
+   for audience,target in targets.items():
+    message_id=str(uuid5(NAMESPACE_URL,'ung-tdl:'+parsed.id+':'+audience))
+    envelope=NexusEnvelope(parsed.source,target,parsed.type,payload,message_id,parsed.ung.correlation_id,None,parsed.ung.schema_version,50,parsed.ung.classification).to_dict()
+    c.execute('INSERT INTO nexus_messages(id,source_system,target_system,message_type,payload,status,created_at,attempts,response_code,delivery_error,delivered_at,direction,principal_id,correlation_id,trace_id,schema_version,priority,classification) VALUES(%s,%s,%s,%s,%s,%s,%s,0,NULL,NULL,NULL,%s,%s,%s,NULL,%s,50,%s)',(message_id,parsed.source,target,parsed.type,psycopg.types.json.Jsonb(payload),'queued',utcnow(),'outbound',producer_id,parsed.ung.correlation_id,parsed.ung.schema_version,parsed.ung.classification))
+    c.execute('INSERT INTO nexus_outbox(message_id,envelope,status,attempts,max_attempts,next_attempt_at,created_at,updated_at) VALUES(%s,%s,%s,0,%s,%s,%s,%s)',(message_id,psycopg.types.json.Jsonb(envelope),'pending',OUTBOX_MAX_ATTEMPTS,utcnow(),utcnow(),utcnow()))
+    accepted_ids.append(message_id)
+ return {'accepted':True,'duplicate':duplicate,'event_id':parsed.id,'status':'durably_accepted' if duplicate else 'queued','outbox_message_ids':accepted_ids,'audience_count':len(targets)}
 
 @app.post('/v1/inbound',status_code=202)
 def inbound(b:MessageIn,authorization:str|None=Header(None)):
