@@ -51,7 +51,6 @@ def configured(monkeypatch):
     monkeypatch.setattr(nexus,"conn",db)
     monkeypatch.setattr(nexus,"auth",lambda permission,authorization: {"id":"janus:service:ung-draco","permissions":["nexus.events.write","nexus.events.audience:ung-atlas","nexus.events.audience:ung-mesh","nexus.events.classification:internal","nexus.events.purpose:authorized_observation_fusion"]})
     monkeypatch.setattr(nexus,"pulsar_transport_auth_ready",lambda:True)
-    monkeypatch.setattr(nexus,"PULSAR_BASE_URL","https://pulsar.invalid")
     monkeypatch.setenv("NEXUS_TDL_AUDIENCE_TARGETS_JSON",json.dumps({"ung-atlas":"UNG-ATLAS","ung-mesh":"UNG-MESH"}))
     return db
 
