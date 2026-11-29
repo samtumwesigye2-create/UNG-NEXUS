@@ -46,18 +46,18 @@ def init():
   for sql in ['ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS response_code INTEGER','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS delivery_error TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS direction TEXT NOT NULL DEFAULT \'outbound\'','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS principal_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS correlation_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS trace_id TEXT','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS schema_version TEXT NOT NULL DEFAULT \'1.0\'','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 50','ALTER TABLE nexus_messages ADD COLUMN IF NOT EXISTS classification TEXT NOT NULL DEFAULT \'internal\'']:c.execute(sql)
   if APOLLO_BASE_URL:c.execute('INSERT INTO nexus_endpoints(id,name,base_url,system_id,enabled,created_at) VALUES(%s,%s,%s,%s,true,%s) ON CONFLICT(name) DO UPDATE SET base_url=EXCLUDED.base_url,system_id=EXCLUDED.system_id,enabled=true',(str(uuid4()),'UNG-APOLLO',APOLLO_BASE_URL+'/v1/nexus/inbound','UNG-APOLLO',utcnow()))
  run_apollo_acceptance_probe()
- if PULSAR_BASE_URL:start_outbox_worker()
+ if pulsar_transport_auth_ready():start_outbox_worker()
 class EndpointIn(BaseModel):name:str;base_url:HttpUrl;system_id:str;enabled:bool=True
 class MessageIn(BaseModel):source_system:str;target_system:str;message_type:str;payload:dict;message_id:str|None=None;correlation_id:str|None=None;trace_id:str|None=None;schema_version:str='1.0';priority:int=50;classification:str='internal';connector:str|None=None
 @app.get('/')
-def root():return {'service':'UNG-NEXUS','status':'online','version':'0.6.0','transport':'UNG-PULSAR' if PULSAR_BASE_URL else 'direct','acceptance':'/v1/acceptance/status','docs':'/docs'}
+def root():return {'service':'UNG-NEXUS','status':'online','version':'0.6.0','transport':pulsar_transport_mode(),'acceptance':'/v1/acceptance/status','docs':'/docs'}
 @app.get('/health')
-def health():return {'status':'ok','service':'UNG-NEXUS','version':'0.6.1','connectors':len(connectors._connectors),'pulsar_transport':bool(PULSAR_BASE_URL),'govbridge_configured':bool(GOVBRIDGE_BASE_URL)}
+def health():return {'status':'ok','service':'UNG-NEXUS','version':'0.6.1','connectors':len(connectors._connectors),'pulsar_transport':pulsar_transport_auth_ready(),'pulsar_transport_mode':pulsar_transport_mode(),'govbridge_configured':bool(GOVBRIDGE_BASE_URL)}
 @app.get('/ready')
 def ready():
  try:
   with conn() as c:c.execute('SELECT 1');probe=c.execute("SELECT status,response_code,message_id,error,created_at FROM nexus_acceptance_checks WHERE target_system='UNG-APOLLO' ORDER BY created_at DESC LIMIT 1").fetchone()
-  return {'status':'ready','database':'connected','janus':JANUS_BASE_URL,'pulsar':PULSAR_BASE_URL or None,'pulsar_configured':bool(PULSAR_BASE_URL),'apollo_registered':bool(APOLLO_BASE_URL),'apollo_acceptance':probe}
+  return {'status':'ready','database':'connected','janus':JANUS_BASE_URL,'pulsar':PULSAR_BASE_URL or None,'pulsar_configured':pulsar_transport_auth_ready(),'pulsar_transport_mode':pulsar_transport_mode(),'apollo_registered':bool(APOLLO_BASE_URL),'apollo_acceptance':probe}
  except Exception:return {'status':'degraded','database':'unavailable','janus':JANUS_BASE_URL,'pulsar':PULSAR_BASE_URL or None,'pulsar_configured':bool(PULSAR_BASE_URL),'apollo_registered':False,'apollo_acceptance':None}
 @app.get('/v1/system')
 def system():return {'system_id':'UNG-NEXUS','domain':'integration-interoperability','capabilities':['endpoint-registry','message-routing','inbound-gateway','pulsar-transport','outbound-http-delivery','integration-audit','standard-envelope','connector-registry','vendor-adapters','idempotent-inbound','idempotent-outbound','retry','janus-bearer-auth','apollo-route','apollo-acceptance-probe','uganda-government-bridge']}
@@ -101,9 +101,14 @@ def deliver(url,envelope,authorization):
   if attempt<DELIVERY_RETRIES:time.sleep(min(.25*(2**(attempt-1)),1.0))
  return False,attempt,last_code,last_error
 
-def pulsar_transport_auth_ready():
+def pulsar_transport_mode():
  from lagrange_transport import LAGRANGE_BASE_URL,LAGRANGE_SECRET
- return bool((LAGRANGE_BASE_URL and LAGRANGE_SECRET) or (PULSAR_BASE_URL and INTERNAL_SERVICE_TOKEN))
+ if LAGRANGE_BASE_URL and LAGRANGE_SECRET:return 'LAGRANGE'
+ if PULSAR_BASE_URL and INTERNAL_SERVICE_TOKEN:return 'direct-PULSAR'
+ return 'unconfigured'
+
+def pulsar_transport_auth_ready():
+ return pulsar_transport_mode()!='unconfigured'
 
 def outbox_message_state(result):
  nested=result.get('result') if isinstance(result,dict) and isinstance(result.get('result'),dict) else result
@@ -183,7 +188,7 @@ def accept_tdl_event(event:dict,authorization:str|None=Header(None)):
   if not isinstance(target,str) or not target.strip():
    raise HTTPException(503,'tdl_audience_target_not_configured')
   targets[audience]=target.strip()
- if not PULSAR_BASE_URL or not pulsar_transport_auth_ready():
+ if not pulsar_transport_auth_ready():
   raise HTTPException(503,'pulsar_transport_auth_not_configured')
  payload=parsed.model_dump(mode='json')
  accepted_ids=[]
@@ -230,7 +235,7 @@ def route_message(b:MessageIn,authorization:str|None=Header(None)):
   out_auth='Bearer '+MESH_SERVICE_TOKEN if b.target_system=='UNG-MESH' and MESH_SERVICE_TOKEN else authorization
   if not target:status='unroutable';attempts=0;code=None;error='no_enabled_endpoint';delivered_at=None
   else:ok,attempts,code,error=deliver(target['base_url'],d,out_auth);status='delivered' if ok else 'failed';delivered_at=utcnow() if ok else None
- elif PULSAR_BASE_URL:
+ elif pulsar_transport_auth_ready():
   if not pulsar_transport_auth_ready():raise HTTPException(503,'pulsar_transport_auth_not_configured')
   with conn() as c:
    existing=c.execute('SELECT * FROM nexus_messages WHERE id=%s',(d['message_id'],)).fetchone()
