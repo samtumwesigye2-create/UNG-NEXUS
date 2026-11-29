@@ -24,11 +24,11 @@ Added NEXUS tests for:
 - Atomic acceptance, multi-audience fan-out, deterministic IDs, duplicate suppression, mapping fail-closed behavior, and idempotency collisions.
 - Outbox success acknowledgement, transient retry, and permanent-failure dead-letter behavior.
 
-NEXUS CI: no workflow run was returned for the latest integration-branch commits at the time of this record. These tests are committed but must not be described as CI-passing until a workflow run completes.
+NEXUS CI: passed on the integration branch. The focused TDL workflow and repository CI both completed successfully; pytest reported 34 passed, compileall passed, and the app import/health smoke check passed. Run IDs: 46223991918 (focused TDL CI) and 46223991863 (repository CI).
 
 LAGRANGE:
 - Draft PR https://github.com/samtumwesigye2-create/UNG-LAGRANGE/pull/2 contains synthetic signed-relay tests for valid forwarding, nonce replay, destination allow-list rejection, invalid signature, and downstream outage.
-- Added a CI workflow to the stacked branch. No run was returned yet; CI status remains unverified.
+- Added CI workflows to the stacked branch and its base branch. No LAGRANGE-specific run was returned yet; CI status remains unverified.
 
 PULSAR:
 - Draft PR https://github.com/samtumwesigye2-create/Data-relay-server-/pull/14 contains synthetic generic-dispatch tests for allow-listed delivery, missing token, permanent HTTP failure, and retryable HTTP failure.
