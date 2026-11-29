@@ -98,6 +98,17 @@ def deliver(url,envelope,authorization):
   if attempt<DELIVERY_RETRIES:time.sleep(min(.25*(2**(attempt-1)),1.0))
  return False,attempt,last_code,last_error
 
+def pulsar_transport_auth_ready():
+ from lagrange_transport import LAGRANGE_BASE_URL,LAGRANGE_SECRET
+ return bool((LAGRANGE_BASE_URL and LAGRANGE_SECRET) or (PULSAR_BASE_URL and INTERNAL_SERVICE_TOKEN))
+
+def outbox_message_state(result):
+ nested=result.get('result') if isinstance(result,dict) and isinstance(result.get('result'),dict) else result
+ return 'queued' if isinstance(nested,dict) and nested.get('status') in ('queued','duplicate') else 'submitted'
+
+def outbox_retry_delay(attempt):
+ return min(300,2**max(0,int(attempt)-1))
+
 def run_outbox_once(batch_size=25):
  now=utcnow();lease=now+timedelta(seconds=OUTBOX_LEASE_SECONDS)
  with conn() as c:
@@ -112,7 +123,7 @@ def run_outbox_once(batch_size=25):
   if isinstance(envelope,str):envelope=json.loads(envelope)
   ok,relay_attempts,code,error,result=relay_to_pulsar(envelope,'Bearer '+INTERNAL_SERVICE_TOKEN if INTERNAL_SERVICE_TOKEN else '')
   if ok:
-   state='queued' if isinstance(result,dict) and result.get('status') in ('queued','duplicate') else 'submitted'
+   state=outbox_message_state(result)
    with conn() as c:
     c.execute("UPDATE nexus_outbox SET status='submitted',response_code=%s,last_error=NULL,lease_until=NULL,updated_at=%s WHERE message_id=%s",(code,utcnow(),row['message_id']))
     c.execute("UPDATE nexus_messages SET status=%s,attempts=%s,response_code=%s,delivery_error=NULL WHERE id=%s",(state,row['attempts'],code,row['message_id']))
@@ -125,7 +136,7 @@ def run_outbox_once(batch_size=25):
      c.execute("UPDATE nexus_outbox SET status='dead-letter',last_error=%s,response_code=%s,lease_until=NULL,updated_at=%s WHERE message_id=%s",(error,code,utcnow(),row['message_id']))
      c.execute("UPDATE nexus_messages SET status='dead-letter',attempts=%s,response_code=%s,delivery_error=%s WHERE id=%s",(row['attempts'],code,error,row['message_id']))
    else:
-    delay=min(300,2**max(0,int(row['attempts'])-1));next_at=utcnow()+timedelta(seconds=delay)
+    delay=outbox_retry_delay(row['attempts']);next_at=utcnow()+timedelta(seconds=delay)
     with conn() as c:
      c.execute("UPDATE nexus_outbox SET status='retry',next_attempt_at=%s,last_error=%s,response_code=%s,lease_until=NULL,updated_at=%s WHERE message_id=%s",(next_at,error,code,utcnow(),row['message_id']))
      c.execute("UPDATE nexus_messages SET status='retry',attempts=%s,response_code=%s,delivery_error=%s WHERE id=%s",(row['attempts'],code,error,row['message_id']))
@@ -171,6 +182,7 @@ def route_message(b:MessageIn,authorization:str|None=Header(None)):
   if not target:status='unroutable';attempts=0;code=None;error='no_enabled_endpoint';delivered_at=None
   else:ok,attempts,code,error=deliver(target['base_url'],d,out_auth);status='delivered' if ok else 'failed';delivered_at=utcnow() if ok else None
  elif PULSAR_BASE_URL:
+  if not pulsar_transport_auth_ready():raise HTTPException(503,'pulsar_transport_auth_not_configured')
   with conn() as c:
    existing=c.execute('SELECT * FROM nexus_messages WHERE id=%s',(d['message_id'],)).fetchone()
    if existing:return {'accepted':True,'duplicate':True,'message':existing}
