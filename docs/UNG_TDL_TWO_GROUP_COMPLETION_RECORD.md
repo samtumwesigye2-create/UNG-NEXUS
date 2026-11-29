@@ -32,7 +32,7 @@ LAGRANGE:
 
 PULSAR:
 - Draft PR https://github.com/samtumwesigye2-create/Data-relay-server-/pull/14 contains synthetic generic-dispatch tests for allow-listed delivery, missing token, permanent HTTP failure, and retryable HTTP failure.
-- The available successful Actions run (46222552273) executed only test_durable_delivery.py (2 passed); it did not execute tests/test_generic_dispatch.py. A dedicated TDL dispatch workflow was added to run both test files. Its result remains pending/unverified.
+- The earlier successful Actions run (46222552273) executed only test_durable_delivery.py (2 passed) and did not execute the new generic-dispatch tests. A dedicated TDL dispatch workflow was then added and completed successfully: run 46223938148 executed both tests/test_generic_dispatch.py and test_durable_delivery.py. This is the verified PULSAR test result.
 
 ## Cross-service test boundary
 
