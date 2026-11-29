@@ -6,6 +6,7 @@ import json, os, time, psycopg, urllib.error, urllib.request, hmac
 from psycopg.rows import dict_row
 from interop import NexusEnvelope, connectors
 from pulsar_transport import relay as relay_to_pulsar
+from pydantic import ValidationError
 from tdl_contract import validate_tdl_event
 from tdl_policy import authorize_tdl_event
 app=FastAPI(title='UNG-NEXUS',version='0.6.2');DB=os.getenv('DATABASE_URL','');JANUS_BASE_URL=os.getenv('JANUS_BASE_URL','https://ung-iam-production.up.railway.app').rstrip('/');APOLLO_BASE_URL=os.getenv('APOLLO_BASE_URL','').rstrip('/');PULSAR_BASE_URL=os.getenv('PULSAR_BASE_URL','').rstrip('/');GOVBRIDGE_BASE_URL=os.getenv('GOVBRIDGE_BASE_URL','').rstrip('/');INTERNAL_SERVICE_TOKEN=os.getenv('NEXUS_INTERNAL_SERVICE_TOKEN','').strip();MESH_SERVICE_TOKEN=os.getenv('MESH_SERVICE_TOKEN','').strip();DELIVERY_TIMEOUT=float(os.getenv('NEXUS_DELIVERY_TIMEOUT','8'));DELIVERY_RETRIES=max(1,min(5,int(os.getenv('NEXUS_DELIVERY_RETRIES','3'))))
@@ -104,13 +105,10 @@ def accept_tdl_event(event:dict,authorization:str|None=Header(None)):
  try:
   parsed=validate_tdl_event(event)
   producer_id=authorize_tdl_event(principal,parsed)
+ except ValidationError:
+  raise HTTPException(422,'invalid_ung_tdl_event')
  except ValueError as exc:
   raise HTTPException(403,str(exc))
- except Exception as exc:
-  # Pydantic validation errors are client contract errors, not authorization failures.
-  from pydantic import ValidationError
-  if isinstance(exc,ValidationError):raise HTTPException(422,'invalid_ung_tdl_event')
-  raise
  payload=parsed.model_dump(mode='json')
  with conn() as c:
   existing=c.execute('SELECT event_id,idempotency_key,payload FROM nexus_tdl_events WHERE event_id=%s OR idempotency_key=%s',(parsed.id,parsed.ung.idempotency_key)).fetchone()
