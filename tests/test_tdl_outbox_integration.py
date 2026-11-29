@@ -29,7 +29,7 @@ class FakeConnection:
         if "INSERT INTO nexus_tdl_events" in sql:
             event_id, idem, producer, payload, created=params
             if event_id in self.db.events or idem in self.db.idempotency: return FakeCursor()
-            row={"event_id":event_id,"idempotency_key":idem,"producer_id":producer,"payload":payload}
+            row={"event_id":event_id,"idempotency_key":idem,"producer_id":producer,"payload":getattr(payload,"obj",payload)}
             self.db.events[event_id]=row;self.db.idempotency[idem]=event_id
             return FakeCursor({"event_id":event_id})
         if "SELECT event_id,idempotency_key,producer_id,payload FROM nexus_tdl_events" in sql:
